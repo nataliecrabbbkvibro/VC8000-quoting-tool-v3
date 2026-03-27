@@ -1,0 +1,152 @@
+/**
+ * VC-8000 Offline HTML Builder
+ * 
+ * Run this once on any machine with internet:
+ *   node build-offline.js
+ * 
+ * Output: VC8000_QuotingTool_Offline.html
+ * That file works forever with zero internet connection.
+ */
+
+const https = require('https');
+const fs = require('fs');
+const path = require('path');
+
+const LIBS = [
+  {
+    name: 'React',
+    url: 'https://unpkg.com/react@18/umd/react.production.min.js',
+  },
+  {
+    name: 'ReactDOM',
+    url: 'https://unpkg.com/react-dom@18/umd/react-dom.production.min.js',
+  },
+  {
+    name: 'Babel Standalone',
+    url: 'https://unpkg.com/@babel/standalone/babel.min.js',
+  },
+  {
+    name: 'SheetJS (XLSX)',
+    url: 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js',
+  },
+];
+
+function download(url) {
+  return new Promise((resolve, reject) => {
+    const makeRequest = (u) => {
+      https.get(u, (res) => {
+        // Follow redirects
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          return makeRequest(res.headers.location);
+        }
+        if (res.statusCode !== 200) {
+          return reject(new Error(`HTTP ${res.statusCode} for ${u}`));
+        }
+        const chunks = [];
+        res.on('data', chunk => chunks.push(chunk));
+        res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+        res.on('error', reject);
+      }).on('error', reject);
+    };
+    makeRequest(url);
+  });
+}
+
+function modifyJSX(jsx) {
+  let src = jsx;
+
+  // Remove the React import — globals are provided by CDN
+  src = src.replace(/^import \{ useState, useMemo \} from "react";\n/m, '');
+
+  // Add global destructure at the top of the file
+  src = '// Globals provided by CDN scripts\nconst { useState, useMemo } = React;\n\n' + src;
+
+  // The file doesn't have export default — confirm and add render call at the end
+  // Find the closing brace of the App function (last line before any export)
+  // App function ends at the last } in the file — add render call after
+  src = src.trimEnd();
+  src += `\n\n// Mount the app\nReactDOM.createRoot(document.getElementById('root')).render(React.createElement(App));\n`;
+
+  return src;
+}
+
+async function build() {
+  // Check JSX file exists
+  const jsxPath = path.join(__dirname, 'vc8000-v3.jsx');
+  if (!fs.existsSync(jsxPath)) {
+    console.error('ERROR: vc8000-v3.jsx not found in the same folder as this script.');
+    process.exit(1);
+  }
+
+  console.log('Reading vc8000-v3.jsx...');
+  const jsx = fs.readFileSync(jsxPath, 'utf8');
+  const modifiedJSX = modifyJSX(jsx);
+
+  // Download libraries
+  const libContents = {};
+  for (const lib of LIBS) {
+    process.stdout.write(`Downloading ${lib.name}... `);
+    try {
+      libContents[lib.name] = await download(lib.url);
+      console.log(`done (${Math.round(libContents[lib.name].length / 1024)}KB)`);
+    } catch (e) {
+      console.error(`FAILED: ${e.message}`);
+      process.exit(1);
+    }
+  }
+
+  console.log('Assembling offline HTML...');
+
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VC-8000 MPS Quoting Tool — BK Vibro</title>
+  <style>
+    body { margin: 0; padding: 0; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <!-- React -->
+  <script>
+${libContents['React']}
+  </script>
+
+  <!-- ReactDOM -->
+  <script>
+${libContents['ReactDOM']}
+  </script>
+
+  <!-- Babel Standalone (JSX transform) -->
+  <script>
+${libContents['Babel Standalone']}
+  </script>
+
+  <!-- SheetJS (Excel export) -->
+  <script>
+${libContents['SheetJS (XLSX)']}
+  </script>
+
+  <!-- VC-8000 Quoting Tool -->
+  <script type="text/babel" data-presets="react">
+${modifiedJSX}
+  </script>
+
+</body>
+</html>`;
+
+  const outPath = path.join(__dirname, 'VC8000_QuotingTool_Offline.html');
+  fs.writeFileSync(outPath, html, 'utf8');
+
+  const sizeMB = (fs.statSync(outPath).size / 1024 / 1024).toFixed(1);
+  console.log(`\nDone! Output: VC8000_QuotingTool_Offline.html (${sizeMB}MB)`);
+  console.log('Open in any browser — works completely offline.');
+}
+
+build().catch(e => {
+  console.error('Build failed:', e.message);
+  process.exit(1);
+});
